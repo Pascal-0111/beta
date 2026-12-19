@@ -11,11 +11,12 @@ html,body{margin:0;height:100%;background:#111;color:#ddd;font:16px -apple-syste
 form{position:absolute;left:50%;top:58%;transform:translate(-50%,-50%);width:min(320px,84vw);display:flex;flex-direction:column;gap:12px}
 input,button{font:inherit;height:48px;border-radius:12px;border:1px solid #333;background:#1b1b1b;color:#eee;padding:0 14px}
 button{background:#2a2a2a}
-#m{min-height:20px;font-size:14px;color:#999;text-align:center}
+#m{min-height:20px;font-size:14px;color:#999;text-align:center;word-break:break-word}
+.hide{visibility:hidden}
 </style>
 </head>
 <body>
-<form id="f" autocomplete="on">
+<form id="f" autocomplete="on" class="hide">
 <input type="text" name="username" value="beta" autocomplete="username" hidden>
 <input id="p" type="password" name="password" autocomplete="current-password" placeholder="Code" required>
 <button id="b">Open</button>
@@ -23,52 +24,94 @@ button{background:#2a2a2a}
 </form>
 <script type="module">
 const $ = (i) => document.getElementById(i);
+const say = (t) => { $("m").textContent = t; };
 const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-const idb = (mode, fn) => new Promise((res, rej) => {
+const EC = { name: "ECDH", namedCurve: "P-256" };
+
+const db = () => new Promise((res, rej) => {
   const o = indexedDB.open("k", 1);
   o.onupgradeneeded = () => o.result.createObjectStore("s");
+  o.onsuccess = () => res(o.result);
   o.onerror = () => rej(o.error);
-  o.onsuccess = () => {
-    const t = o.result.transaction("s", mode), s = t.objectStore("s"), r = fn(s);
-    t.oncomplete = () => { o.result.close(); res(r && r.result); };
-    t.onerror = () => rej(t.error);
-  };
 });
-const say = (t) => { $("m").textContent = t; };
-if (!("serviceWorker" in navigator) || !crypto.subtle) { say("Not supported"); $("b").disabled = true; }
-const reg = navigator.serviceWorker.register("sw.js");
+const tx = async (mode, fn) => {
+  const d = await db();
+  return new Promise((res, rej) => {
+    const t = d.transaction("s", mode), r = fn(t.objectStore("s"));
+    t.oncomplete = () => { d.close(); res(r && r.result); };
+    t.onerror = t.onabort = () => { d.close(); rej(t.error); };
+  });
+};
+const get = (k) => tx("readonly", (s) => s.get(k));
+const put = (k, v) => tx("readwrite", (s) => s.put(v, k));
+const del = (k) => tx("readwrite", (s) => s.delete(k));
+
+const reg = "serviceWorker" in navigator ? navigator.serviceWorker.register("sw.js") : Promise.reject(new Error("no service worker"));
+reg.catch(() => {});
 
 async function unwrap(pass) {
   const v = await (await fetch("vault.json", { cache: "no-store" })).json();
   const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
   const k = await crypto.subtle.deriveKey({ name: "PBKDF2", salt: b64(v.s), iterations: v.n, hash: "SHA-256" }, base, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
-  const pk = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64(v.i) }, k, b64(v.k));
-  return crypto.subtle.importKey("pkcs8", pk, { name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+  return crypto.subtle.decrypt({ name: "AES-GCM", iv: b64(v.i) }, k, b64(v.k));
 }
 
-async function controlled() {
+async function keep(pk) {
+  const key = await crypto.subtle.importKey("pkcs8", pk, EC, false, ["deriveBits"]);
+  try { await put("key", key); } catch (e) { await put("key", pk); }
+  return key;
+}
+
+async function load() {
+  const v = await get("key");
+  if (!v) return null;
+  return v instanceof ArrayBuffer ? crypto.subtle.importKey("pkcs8", v, EC, false, ["deriveBits"]) : v;
+}
+
+async function open(bin, key) {
+  const n = new DataView(bin).getUint32(0);
+  const head = JSON.parse(new TextDecoder().decode(new Uint8Array(bin, 4, n)));
+  const epk = await crypto.subtle.importKey("raw", b64(head.e), EC, false, []);
+  const bits = await crypto.subtle.deriveBits({ name: "ECDH", public: epk }, key, 256);
+  const hk = await crypto.subtle.importKey("raw", bits, "HKDF", false, ["deriveKey"]);
+  const ak = await crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: b64(head.e), info: new TextEncoder().encode("v1") }, hk, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64(head.i) }, ak, new Uint8Array(bin, 4 + n));
+  return JSON.parse(await new Response(new Blob([pt]).stream().pipeThrough(new DecompressionStream("gzip"))).text());
+}
+
+async function install(key) {
+  const ver = (await (await fetch("app.txt", { cache: "no-store" })).text()).trim();
+  const r = await fetch("app.bin?" + ver, { cache: "no-store" });
+  if (!r.ok) throw new Error("download " + r.status);
+  const files = await open(await r.arrayBuffer(), key);
+  const base = new URL(".", location.href).pathname;
+  const cache = await caches.open("app-" + ver);
+  await Promise.all(Object.entries(files).map(([p, f]) => cache.put(base + p, new Response(f.b ? b64(f.d) : f.d, { headers: { "content-type": f.t } }))));
+  await put("ver", ver);
+  for (const k of await caches.keys()) if (k.startsWith("app-") && k !== "app-" + ver) await caches.delete(k);
+  await reg;
   await navigator.serviceWorker.ready;
-  if (navigator.serviceWorker.controller) return;
-  await new Promise((r) => { navigator.serviceWorker.addEventListener("controllerchange", r, { once: true }); setTimeout(r, 3000); });
+  location.reload();
 }
 
-function syncNow() {
-  return new Promise((res) => {
-    const t = setTimeout(() => res(false), 60000);
-    navigator.serviceWorker.addEventListener("message", (e) => { clearTimeout(t); res(e.data === "ok"); }, { once: true });
-    navigator.serviceWorker.ready.then((r) => r.active.postMessage("sync"));
-  });
-}
+const fail = (e) => { say("Could not open (" + ((e && (e.message || e.name)) || e) + ")"); $("b").disabled = false; $("f").classList.remove("hide"); };
+
+(async () => {
+  let key = null;
+  try { key = await load(); } catch (e) {}
+  if (!key) { $("f").classList.remove("hide"); return; }
+  try { await install(key); } catch (e) {
+    if (e && e.name === "OperationError") { await del("key").catch(() => {}); say("Enter code again"); $("f").classList.remove("hide"); }
+    else fail(e);
+  }
+})();
 
 $("f").onsubmit = async (e) => {
   e.preventDefault();
   $("b").disabled = true; say("…");
-  let key;
-  try { key = await unwrap($("p").value); } catch (err) { say("Wrong code"); $("b").disabled = false; return; }
-  await idb("readwrite", (s) => s.put(key, "key"));
-  await reg; await controlled();
-  if (await syncNow()) location.reload();
-  else { say("Could not open"); $("b").disabled = false; }
+  let pk;
+  try { pk = await unwrap($("p").value); } catch (err) { say("Wrong code"); $("b").disabled = false; return; }
+  try { await install(await keep(pk)); } catch (err) { fail(err); }
 };
 </script>
 </body>
