@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<title>beta</title>
+<style>
+html,body{margin:0;height:100%;background:#111;color:#ddd;font:16px -apple-system,system-ui,sans-serif}
+form{position:absolute;left:50%;top:58%;transform:translate(-50%,-50%);width:min(320px,84vw);display:flex;flex-direction:column;gap:12px}
+input,button{font:inherit;height:48px;border-radius:12px;border:1px solid #333;background:#1b1b1b;color:#eee;padding:0 14px}
+button{background:#2a2a2a}
+#m{min-height:20px;font-size:14px;color:#999;text-align:center}
+</style>
+</head>
+<body>
+<form id="f" autocomplete="on">
+<input type="text" name="username" value="beta" autocomplete="username" hidden>
+<input id="p" type="password" name="password" autocomplete="current-password" placeholder="Code" required>
+<button id="b">Open</button>
+<div id="m"></div>
+</form>
+<script type="module">
+const $ = (i) => document.getElementById(i);
+const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const idb = (mode, fn) => new Promise((res, rej) => {
+  const o = indexedDB.open("k", 1);
+  o.onupgradeneeded = () => o.result.createObjectStore("s");
+  o.onerror = () => rej(o.error);
+  o.onsuccess = () => {
+    const t = o.result.transaction("s", mode), s = t.objectStore("s"), r = fn(s);
+    t.oncomplete = () => { o.result.close(); res(r && r.result); };
+    t.onerror = () => rej(t.error);
+  };
+});
+const say = (t) => { $("m").textContent = t; };
+if (!("serviceWorker" in navigator) || !crypto.subtle) { say("Not supported"); $("b").disabled = true; }
+const reg = navigator.serviceWorker.register("sw.js");
+
+async function unwrap(pass) {
+  const v = await (await fetch("vault.json", { cache: "no-store" })).json();
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
+  const k = await crypto.subtle.deriveKey({ name: "PBKDF2", salt: b64(v.s), iterations: v.n, hash: "SHA-256" }, base, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+  const pk = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64(v.i) }, k, b64(v.k));
+  return crypto.subtle.importKey("pkcs8", pk, { name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+}
+
+async function controlled() {
+  await navigator.serviceWorker.ready;
+  if (navigator.serviceWorker.controller) return;
+  await new Promise((r) => { navigator.serviceWorker.addEventListener("controllerchange", r, { once: true }); setTimeout(r, 3000); });
+}
+
+function syncNow() {
+  return new Promise((res) => {
+    const t = setTimeout(() => res(false), 60000);
+    navigator.serviceWorker.addEventListener("message", (e) => { clearTimeout(t); res(e.data === "ok"); }, { once: true });
+    navigator.serviceWorker.ready.then((r) => r.active.postMessage("sync"));
+  });
+}
+
+$("f").onsubmit = async (e) => {
+  e.preventDefault();
+  $("b").disabled = true; say("…");
+  let key;
+  try { key = await unwrap($("p").value); } catch (err) { say("Wrong code"); $("b").disabled = false; return; }
+  await idb("readwrite", (s) => s.put(key, "key"));
+  await reg; await controlled();
+  if (await syncNow()) location.reload();
+  else { say("Could not open"); $("b").disabled = false; }
+};
+</script>
+</body>
+</html>
