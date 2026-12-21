@@ -1,5 +1,5 @@
 const BASE = new URL(self.registration.scope).pathname;
-const RAW = new Set(["sw.js", "vault.json", "app.bin", "app.txt"]);
+const RAW = new Set(["sw.js", "vault.json", "app.bin", "app.txt", "apple-touch-icon.png"]);
 
 const getVer = () => new Promise((res) => {
   const o = indexedDB.open("k", 1);
